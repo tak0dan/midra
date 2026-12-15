@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Translate the supported, safe subset of pacman command syntax to Portage."""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+
+ATOM = re.compile(r"[A-Za-z0-9+_.@/-]+\Z")
+FORBIDDEN_GLOBALS = {"--root", "--dbpath", "--config", "--cachedir", "--hookdir", "--sysroot"}
+
+
+class UsageError(Exception):
+    pass
+
+
+def atoms(values: list[str]) -> list[str]:
+    if not values:
+        raise UsageError("at least one package name is required")
+    for value in values:
+        if value.startswith("-") or value.endswith(".pkg.tar.zst") or not ATOM.fullmatch(value) or ".." in value.split("/"):
+            raise UsageError(f"unsafe or unsupported package atom: {value!r}")
+    return values
+
+
+def translate(argv: list[str]) -> list[list[str]]:
+    """Return argv vectors. No shell is used and no operation runs unless --execute is present."""
+    if not argv or argv[0] != "pacman":
+        raise UsageError("usage: midra-pacman pacman <pacman arguments> [--execute]")
+    args = argv[1:]
+    if "--execute" in args:
+        args.remove("--execute")
+    if any(arg in FORBIDDEN_GLOBALS or arg.startswith(tuple(x + "=" for x in FORBIDDEN_GLOBALS)) for arg in args):
+        raise UsageError("pacman root/config overrides are not supported; Midra only manages the running Gentoo system")
+    if "--noconfirm" in args:
+        args.remove("--noconfirm")  # Keep Portage's confirmation prompt for every mutating action.
+    if not args:
+        raise UsageError("a pacman operation is required")
+
+    op = args[0]
+    rest = args[1:]
+    if op in ("-Syu", "-Syyu"):
+        if rest:
+            raise UsageError(f"{op} does not accept package arguments")
+        return [["emaint", "sync", "-a"], ["emerge", "--ask", "--verbose", "--update", "--deep", "--newuse", "@world"]]
+    if op in ("-Sy", "-Syy"):
+        if rest:
+            raise UsageError(f"{op} does not accept package arguments")
+        return [["emaint", "sync", "-a"]]
+    if op == "-S":
+        if any(arg.startswith("-") for arg in rest):
+            raise UsageError("unsupported -S switch; only package atoms are accepted")
+        return [["emerge", "--ask", "--verbose", "--oneshot", *atoms(rest)]]
+    if op == "-Ss":
+        if not rest or any(arg.startswith("-") for arg in rest):
+            raise UsageError("-Ss requires one or more plain search terms")
+        return [["emerge", "--search", *rest]]
+    if op == "-Si":
+        return [["emerge", "--pretend", "--verbose", *atoms(rest)]]
+    if op in ("-Q", "-Qq"):
+        if not rest:
+            return [["qlist", "-IC"]]
+        return [["qlist", "-IC", *atoms(rest)]]
+    if op in ("-Qi", "-Qii"):
+        return [["equery", "meta", *atoms(rest)]]
+    if op == "-Ql":
+        return [["qlist", "-p", *atoms(rest)]]
+    if op in ("-R", "-Rs", "-Rns"):
+        return [["emerge", "--ask", "--verbose", "--depclean", *atoms(rest)]]
+    if op in ("-U", "-F", "-Scc", "-Sc"):
+        raise UsageError(f"{op} has no safe direct Portage equivalent; use emerge/emaint with review")
+    raise UsageError(f"unsupported pacman operation {op!r}; run 'midra-pacman --help' for the supported subset")
+
+
+def main(argv: list[str]) -> int:
+    execute = "--execute" in argv
+    if argv in (["--help"], ["-h"]):
+        print("""Usage: midra-pacman pacman <operation> [arguments] [--execute]
+
+Supported: -Syu, -Sy, -S, -Ss, -Si, -Q, -Qi, -Ql, -Rns.
+By default this prints a plan. --execute runs Portage commands; installs, updates,
+and removals retain Portage's interactive --ask prompt. It never uses a shell.
+""")
+        return 0
+    try:
+        commands = translate(argv)
+    except UsageError as exc:
+        print(f"midra-pacman: {exc}", file=sys.stderr)
+        return 2
+    for command in commands:
+        print("Plan: " + " ".join(command))
+    if not execute:
+        return 0
+    bindir = os.environ.get("MIDRA_BIN_DIR")
+    for command in commands:
+        executable = os.path.join(bindir, command[0]) if bindir else shutil.which(command[0])
+        if not executable:
+            print(f"midra-pacman: required Gentoo tool is unavailable: {command[0]}", file=sys.stderr)
+            return 127
+        result = subprocess.run([executable, *command[1:]], check=False)
+        if result.returncode:
+            return result.returncode
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

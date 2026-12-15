@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Verify a Gentoo Stage 3 archive and optionally unpack it into an empty temp root."""
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import posixpath
+import shutil
+import subprocess
+import tarfile
+
+
+def fail(message: str) -> "NoReturn":
+    raise SystemExit(f"midra-stage3: {message}")
+
+
+def check_target(path: pathlib.Path) -> pathlib.Path:
+    if path.is_symlink():
+        fail("target must not be a symlink")
+    if not path.exists() or not path.is_dir():
+        fail("target must be an existing directory")
+    target = path.resolve(strict=True)
+    tmp = pathlib.Path(os.environ.get("TMPDIR", "/tmp")).resolve()
+    if target == tmp or tmp not in target.parents:
+        fail(f"prototype extraction is restricted to directories below {tmp}")
+    if any(target.iterdir()):
+        fail("target must be empty; existing files are never overwritten")
+    return target
+
+
+def safe_archive(archive: pathlib.Path) -> int:
+    """Reject traversal and links escaping the extraction root before invoking tar."""
+    count = 0
+    try:
+        with tarfile.open(archive, "r:*") as tf:
+            for member in tf:
+                count += 1
+                name = member.name
+                clean = name.removeprefix("./")
+                if name.startswith("/") or ".." in pathlib.PurePosixPath(clean).parts:
+                    fail(f"unsafe archive member path: {name!r}")
+                if member.issym() or member.islnk():
+                    link = member.linkname
+                    if link.startswith("/"):
+                        fail(f"absolute archive link is not accepted by this prototype: {name!r} -> {link!r}")
+                    base = posixpath.dirname(clean) if member.issym() else ""
+                    resolved = posixpath.normpath(posixpath.join(base, link))
+                    if resolved == ".." or resolved.startswith("../"):
+                        fail(f"archive link escapes extraction root: {name!r} -> {link!r}")
+    except (OSError, tarfile.TarError) as exc:
+        fail(f"could not read Stage 3 archive: {exc}")
+    if count == 0:
+        fail("Stage 3 archive is empty")
+    return count
+
+
+def verify(archive: pathlib.Path, signature: pathlib.Path, keyring: pathlib.Path) -> None:
+    for path, label in ((archive, "Stage 3 archive"), (signature, "detached signature"), (keyring, "trusted Gentoo keyring")):
+        if not path.is_file():
+            fail(f"{label} is missing: {path}")
+    gpgv = shutil.which("gpgv")
+    if not gpgv:
+        fail("gpgv is required to verify the Stage 3 signature")
+    result = subprocess.run([gpgv, "--keyring", str(keyring), str(signature), str(archive)], capture_output=True, text=True)
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        fail("Gentoo Stage 3 signature verification failed" + (f": {detail}" if detail else ""))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", required=True, type=pathlib.Path, help="locally downloaded Gentoo stage3 tarball")
+    parser.add_argument("--signature", required=True, type=pathlib.Path, help="the matching Gentoo .tar.xz.asc signature")
+    parser.add_argument("--keyring", required=True, type=pathlib.Path, help="locally trusted Gentoo release keyring")
+    parser.add_argument("--target", required=True, type=pathlib.Path, help="empty temporary target directory (prototype scope)")
+    parser.add_argument("--extract", action="store_true", help="unpack after signature and path-safety checks")
+    args = parser.parse_args(argv)
+    target = check_target(args.target)
+    archive = args.archive.absolute()
+    signature = args.signature.absolute()
+    keyring = args.keyring.absolute()
+    verify(archive, signature, keyring)
+    members = safe_archive(archive)
+    print(f"Verified Gentoo signature; {members} archive members pass the path/link checks.")
+    if not args.extract:
+        print(f"Plan only: unpack {archive.name} into empty temporary directory {target}")
+        return 0
+    tar = shutil.which("tar")
+    if not tar:
+        fail("GNU tar is required")
+    ownership = "--same-owner" if os.geteuid() == 0 else "--no-same-owner"
+    command = [tar, "--extract", "--file", str(archive), "--directory", str(target),
+               "--xattrs", "--xattrs-include=*.*", "--numeric-owner", ownership]
+    result = subprocess.run(command, check=False)
+    if result.returncode:
+        fail(f"tar extraction failed with exit status {result.returncode}")
+    print(f"Stage 3 extracted to {target}. This is a bootstrap root only, not an installed bootable system.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
