@@ -8,6 +8,7 @@ import http.client
 import os
 import pathlib
 import posixpath
+import re
 import shutil
 import subprocess
 import tempfile
@@ -15,15 +16,16 @@ import tarfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from urllib.parse import urlsplit
 
 
-OFFICIAL_BASE = "https://distfiles.gentoo.org/releases/amd64/autobuilds/"
+OFFICIAL_BASE = "https://distfiles.gentoo.org/releases/amd64/autobuilds/current-stage3-amd64-openrc/"
 POINTER = "latest-stage3-amd64-openrc.txt"
 MAX_POINTER = 64 * 1024
 MAX_SIGNATURE = 64 * 1024
 MAX_STAGE3 = 2 * 1024 * 1024 * 1024
 HTTP_TIMEOUT = 30
-FILENAME = __import__("re").compile(r"\A([0-9]{8}T[0-9]{6}Z)/stage3-amd64-openrc-\1\.tar\.xz\Z")
+FILENAME = re.compile(r"\Astage3-amd64-openrc-([0-9]{8}T[0-9]{6}Z)\.tar\.xz\Z")
 
 
 def fail(message: str) -> "NoReturn":
@@ -127,7 +129,7 @@ def parse_pointer(data: bytes) -> tuple[str, int]:
 
 
 def _download(url: str, destination: pathlib.Path, limit: int, *, opener=urllib.request.urlopen) -> int:
-    parsed = urllib.parse.urlsplit(url)
+    parsed = urlsplit(url)
     if parsed.scheme != "https" or parsed.hostname != "distfiles.gentoo.org" or parsed.username or parsed.password or parsed.port:
         fail("Gentoo artifact URL is outside the trusted HTTPS host")
     total = 0
@@ -159,7 +161,7 @@ def _download(url: str, destination: pathlib.Path, limit: int, *, opener=urllib.
 @contextlib.contextmanager
 def fetch_current(keyring: pathlib.Path, *, base: str = OFFICIAL_BASE, opener=urllib.request.urlopen):
     """Yield atomically staged, trusted Stage 3 paths; always remove fetched data."""
-    parsed = urllib.parse.urlsplit(base)
+    parsed = urlsplit(base)
     if parsed.scheme != "https" or parsed.hostname != "distfiles.gentoo.org" or parsed.username or parsed.password or parsed.port:
         fail("Stage 3 mirror must be HTTPS on distfiles.gentoo.org")
     root = base.rstrip("/") + "/"

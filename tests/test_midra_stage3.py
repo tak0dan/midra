@@ -6,6 +6,7 @@ import tarfile
 import tempfile
 import io
 import importlib.machinery
+import urllib.parse
 import unittest
 from unittest import mock
 
@@ -111,8 +112,17 @@ class Response:
 
 class FetchTests(unittest.TestCase):
     pointer = (b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n"
-               b"# latest\n20261220T170102Z/stage3-amd64-openrc-20261220T170102Z.tar.xz 8\n"
-               b"-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n")
+               b"# Latest as of Mon, 21 Dec 2026 14:00:00 +0000\n# ts=1797861600\n"
+               b"stage3-amd64-openrc-20261220T170102Z.tar.xz 278708540\n"
+               b"-----BEGIN PGP SIGNATURE-----\n"
+               b"iQFPBAEBCAA5FiEEU05CCatJ7uHBnZYWLERpXbn2BD0FAmspMSEbFIAAAAAABAAO\n"
+               b"bWFudTIsMi41KzEuMTIsMiwyAAoJECxEaV259gQ9azgIAJuoBhrmKrQwoBSyt7ku\n"
+               b"mNTIhc9oY4fTvRRMIs9EnXtxP7Bw1Fx3kziB8cxZn80o6AfqD4Nsk4PqhC3/Jw3h\n"
+               b"5+GtPEt9esjLhKRWCJnCS3LTcMbZ/MQHw+krRxB+ofMNTy243tolzAMGOCbfFOCW\n"
+               b"pUcal9KEoerV68C99b1B0IWLrpHfWh4PKxP56WxxHoAmOH9LjaZCp4zFB9LT7Jcf\n"
+               b"EFfZmf17uHMKm1gEyJpIeRFLx9K601OOBHtgYpEPo8lcMnaiBwjOi4NZXUo3CYZb\n"
+               b"UbvkwljXYy25laCyCiEG1bwODH9VA62sLcZSsHkMvUNhsiBr5Sy+cV3h2wEM6gzG\n"
+               b"ajs=\n=oYhv\n-----END PGP SIGNATURE-----\n")
     archive = b"archive!"
     signature = b"detached-signature"
 
@@ -125,14 +135,17 @@ class FetchTests(unittest.TestCase):
         cmd = fakebin / "gpgv"
         cmd.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + str(log) + "\nexit " + str(gpg) + "\n")
         cmd.chmod(0o755)
+        pointer = (b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n"
+                   b"# latest\nstage3-amd64-openrc-20261220T170102Z.tar.xz 8\n"
+                   b"-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n")
         mapping = responses or {
-            midra.POINTER: self.pointer,
-            "20261220T170102Z/stage3-amd64-openrc-20261220T170102Z.tar.xz": self.archive,
-            "20261220T170102Z/stage3-amd64-openrc-20261220T170102Z.tar.xz.asc": self.signature,
+            midra.POINTER: pointer,
+            "stage3-amd64-openrc-20261220T170102Z.tar.xz": self.archive,
+            "stage3-amd64-openrc-20261220T170102Z.tar.xz.asc": self.signature,
         }
         def opener(url, timeout):
             self.assertEqual(timeout, midra.HTTP_TIMEOUT)
-            path = __import__("urllib.parse").parse.urlsplit(url).path.split("/autobuilds/", 1)[1]
+            path = urllib.parse.urlsplit(url).path.rsplit("/", 1)[1]
             if path not in mapping:
                 raise AssertionError(f"unexpected fetch: {url}")
             value = mapping[path]
@@ -162,6 +175,10 @@ class FetchTests(unittest.TestCase):
             with self.subTest(value=value[:32]), self.assertRaises(SystemExit):
                 midra.parse_pointer(value)
 
+    def test_captured_official_pointer_shape_parses_timestamped_filename_and_size(self):
+        self.assertEqual(midra.parse_pointer(self.pointer),
+                         ("stage3-amd64-openrc-20261220T170102Z.tar.xz", 278708540))
+
     def test_unsigned_pointer_or_bad_detached_signature_fails_and_cleans(self):
         for fail_code in (1,):
             with tempfile.TemporaryDirectory() as d:
@@ -176,11 +193,14 @@ class FetchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)
             keyring, fakebin, _log, opener = self.fixture(root)
-            mapping = {midra.POINTER: self.pointer,
-                       "20261220T170102Z/stage3-amd64-openrc-20261220T170102Z.tar.xz": b"short",
-                       "20261220T170102Z/stage3-amd64-openrc-20261220T170102Z.tar.xz.asc": self.signature}
+            pointer = (b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n"
+                       b"stage3-amd64-openrc-20261220T170102Z.tar.xz 8\n"
+                       b"-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n")
+            mapping = {midra.POINTER: pointer,
+                       "stage3-amd64-openrc-20261220T170102Z.tar.xz": b"short",
+                       "stage3-amd64-openrc-20261220T170102Z.tar.xz.asc": self.signature}
             def short(url, timeout):
-                path = __import__("urllib.parse").parse.urlsplit(url).path.split("/autobuilds/", 1)[1]
+                path = urllib.parse.urlsplit(url).path.rsplit("/", 1)[1]
                 return Response(mapping[path])
             with mock.patch.object(midra.shutil, "which", return_value=str(fakebin / "gpgv")), mock.patch.dict(os.environ, PATH=str(fakebin)):
                 with self.assertRaises(SystemExit), midra.fetch_current(keyring, opener=short): pass
