@@ -101,8 +101,8 @@ class Stage3Tests(unittest.TestCase):
 
 
 class Response:
-    status = 200
-    def __init__(self, data, length=None):
+    def __init__(self, data, length=None, status=200):
+        self.status = status
         self.stream = io.BytesIO(data)
         self.headers = {} if length is None else {"Content-Length": str(length)}
     def __enter__(self): return self
@@ -145,7 +145,11 @@ class FetchTests(unittest.TestCase):
         }
         def opener(url, timeout):
             self.assertEqual(timeout, midra.HTTP_TIMEOUT)
-            path = urllib.parse.urlsplit(url).path.rsplit("/", 1)[1]
+            parsed = urllib.parse.urlsplit(url)
+            self.assertEqual(parsed.scheme, "https")
+            self.assertEqual(parsed.hostname, "distfiles.gentoo.org")
+            self.assertEqual(parsed.path.rsplit("/", 1)[0], "/releases/amd64/autobuilds/current-stage3-amd64-openrc")
+            path = parsed.path.rsplit("/", 1)[1]
             if path not in mapping:
                 raise AssertionError(f"unexpected fetch: {url}")
             value = mapping[path]
@@ -163,7 +167,22 @@ class FetchTests(unittest.TestCase):
                     self.assertEqual(signature.read_bytes(), self.signature)
                     stage = archive.parent
                     self.assertIn("--keyring", log.read_text())
+                    self.assertIn(str(keyring), log.read_text())
                 self.assertFalse(stage.exists())
+
+    def test_exact_official_pointer_url_is_requested(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            keyring, fakebin, _log, opener = self.fixture(root)
+            requests = []
+            def recording(url, timeout):
+                requests.append(url)
+                return opener(url, timeout)
+            with mock.patch.object(midra.shutil, "which", return_value=str(fakebin / "gpgv")), mock.patch.dict(os.environ, PATH=str(fakebin)):
+                with midra.fetch_current(keyring, opener=recording): pass
+            self.assertEqual(requests[0], "https://distfiles.gentoo.org/releases/amd64/autobuilds/current-stage3-amd64-openrc/latest-stage3-amd64-openrc.txt")
+            self.assertEqual(requests[1], "https://distfiles.gentoo.org/releases/amd64/autobuilds/current-stage3-amd64-openrc/stage3-amd64-openrc-20261220T170102Z.tar.xz")
+            self.assertEqual(requests[2], requests[1] + ".asc")
 
     def test_bad_signed_pointer_shapes_fail_closed(self):
         bad = [b"", b"x y\nextra row 3\n",
@@ -179,32 +198,60 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(midra.parse_pointer(self.pointer),
                          ("stage3-amd64-openrc-20261220T170102Z.tar.xz", 278708540))
 
-    def test_unsigned_pointer_or_bad_detached_signature_fails_and_cleans(self):
-        for fail_code in (1,):
-            with tempfile.TemporaryDirectory() as d:
-                root = pathlib.Path(d)
-                keyring, fakebin, _log, opener = self.fixture(root, gpg=fail_code)
-                with mock.patch.object(midra.shutil, "which", return_value=str(fakebin / "gpgv")), mock.patch.dict(os.environ, PATH=str(fakebin)):
-                    with self.assertRaises(SystemExit), midra.fetch_current(keyring, opener=opener):
-                        pass
-                    self.assertEqual(list(root.glob("midra-stage3-*")), [])
-
-    def test_truncated_oversized_and_untrusted_mirror_fail_closed(self):
+    def test_pointer_signature_failure_cleans_temp_downloads(self):
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)
-            keyring, fakebin, _log, opener = self.fixture(root)
+            keyring, fakebin, _log, opener = self.fixture(root, gpg=1)
+            with mock.patch.object(midra.shutil, "which", return_value=str(fakebin / "gpgv")), mock.patch.dict(os.environ, PATH=str(fakebin)):
+                with self.assertRaises(SystemExit), midra.fetch_current(keyring, opener=opener): pass
+            self.assertEqual(list(root.glob("midra-stage3-*")), [])
+
+    def test_detached_archive_signature_failure_after_valid_pointer_cleans(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            keyring, fakebin, log, opener = self.fixture(root)
+            second = root / "second-gpgv-call"
+            fakebin.joinpath("gpgv").write_text(
+                "#!/bin/sh\n"
+                f"if [ -e {second} ]; then exit 1; fi\n"
+                f"/usr/bin/touch {second}\nexit 0\n"
+            )
+            fakebin.joinpath("gpgv").chmod(0o755)
+            with mock.patch.object(midra.shutil, "which", return_value=str(fakebin / "gpgv")), mock.patch.dict(os.environ, PATH=str(fakebin)):
+                with self.assertRaises(SystemExit), midra.fetch_current(keyring, opener=opener): pass
+            self.assertTrue(second.is_file())
+            self.assertEqual(list(root.glob("midra-stage3-*")), [])
+
+    def test_truncated_oversized_content_length_and_http_failures_clean(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            keyring, fakebin, _log, _default_opener = self.fixture(root)
             pointer = (b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n"
                        b"stage3-amd64-openrc-20261220T170102Z.tar.xz 8\n"
                        b"-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n")
             mapping = {midra.POINTER: pointer,
                        "stage3-amd64-openrc-20261220T170102Z.tar.xz": b"short",
                        "stage3-amd64-openrc-20261220T170102Z.tar.xz.asc": self.signature}
-            def short(url, timeout):
-                path = urllib.parse.urlsplit(url).path.rsplit("/", 1)[1]
-                return Response(mapping[path])
-            with mock.patch.object(midra.shutil, "which", return_value=str(fakebin / "gpgv")), mock.patch.dict(os.environ, PATH=str(fakebin)):
-                with self.assertRaises(SystemExit), midra.fetch_current(keyring, opener=short): pass
-            with self.assertRaises(SystemExit), midra.fetch_current(keyring, base="http://distfiles.gentoo.org/autobuilds/", opener=short): pass
+            scenarios = (
+                ("truncated", Response(b"short", length=8)),
+                ("body-exceeds-signed-size", Response(b"123456789")),
+                ("oversized-body", Response(b"123456789", length=9)),
+                ("invalid-content-length", Response(b"archive!", length="eight")),
+                ("oversized-content-length", Response(b"archive!", length=midra.MAX_STAGE3 + 1)),
+                ("http-status", Response(b"", status=404)),
+            )
+            for name, bad_response in scenarios:
+                with self.subTest(name=name):
+                    def broken(url, timeout):
+                        path = urllib.parse.urlsplit(url).path.rsplit("/", 1)[1]
+                        if path == midra.POINTER:
+                            return Response(pointer)
+                        if path.endswith(".asc"):
+                            return Response(self.signature)
+                        return bad_response
+                    with mock.patch.object(midra.shutil, "which", return_value=str(fakebin / "gpgv")), mock.patch.dict(os.environ, PATH=str(fakebin)):
+                        with self.assertRaises(SystemExit), midra.fetch_current(keyring, opener=broken): pass
+                    self.assertEqual(list(root.glob("midra-stage3-*")), [])
 
 
 if __name__ == "__main__":
