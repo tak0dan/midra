@@ -34,10 +34,17 @@ that escape the extraction root. The extraction target must be empty and
 inside the system temporary directory. These constraints intentionally make
 the current tool a safe local prototype rather than a disk installer.
 
-The prototype does not bootstrap a keyring from the network. A future release
-must establish the Gentoo release keys through a reviewed trust path, pin the
-key fingerprints in the signed Midra source/repository, and verify Gentoo
-signatures before the ISO or installer handles the Stage 3.
+The prototype has an online fetch path, but it does not bootstrap a keyring
+from the network. It verifies Gentoo's clear-signed
+`latest-stage3-amd64-openrc.txt` with the operator-supplied trusted keyring,
+strictly accepts one timestamped OpenRC Stage 3 filename and bounded byte
+size, then downloads the archive and adjacent `.asc` over HTTPS from
+`distfiles.gentoo.org`. It verifies the archive's detached signature using
+that same keyring before the existing archive-path checks and plan/extract
+boundary. Temporary downloads are removed on success and failure. The
+keyring must be established out of band through a reviewed Gentoo trust
+procedure; the tool never fetches or imports keys. This layer is not a disk
+installer and does not make Midra bootable or selectable in Starmap.
 
 ## Pacman syntax compatibility
 

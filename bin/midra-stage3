@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import http.client
 import os
 import pathlib
 import posixpath
 import shutil
 import subprocess
+import tempfile
 import tarfile
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+OFFICIAL_BASE = "https://distfiles.gentoo.org/releases/amd64/autobuilds/"
+POINTER = "latest-stage3-amd64-openrc.txt"
+MAX_POINTER = 64 * 1024
+MAX_SIGNATURE = 64 * 1024
+MAX_STAGE3 = 2 * 1024 * 1024 * 1024
+HTTP_TIMEOUT = 30
+FILENAME = __import__("re").compile(r"\A([0-9]{8}T[0-9]{6}Z)/stage3-amd64-openrc-\1\.tar\.xz\Z")
 
 
 def fail(message: str) -> "NoReturn":
@@ -68,22 +83,136 @@ def verify(archive: pathlib.Path, signature: pathlib.Path, keyring: pathlib.Path
         fail("Gentoo Stage 3 signature verification failed" + (f": {detail}" if detail else ""))
 
 
+def _trusted_gpgv(keyring: pathlib.Path, signature: pathlib.Path, *files: pathlib.Path) -> None:
+    gpgv = shutil.which("gpgv")
+    if not gpgv:
+        fail("gpgv is required to verify Gentoo signatures")
+    command = [gpgv, "--keyring", str(keyring), str(signature)]
+    if files:
+        command.extend(str(p) for p in files)
+    result = subprocess.run(command,
+                            capture_output=True, text=True, timeout=HTTP_TIMEOUT)
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        fail("Gentoo signature verification failed" + (f": {detail}" if detail else ""))
+
+
+def parse_pointer(data: bytes) -> tuple[str, int]:
+    """Parse one verified clear-signed payload; signature verification happens first."""
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        fail("Gentoo latest pointer is not ASCII")
+    lines = text.splitlines()
+    if not lines or lines[0] != "-----BEGIN PGP SIGNED MESSAGE-----":
+        fail("Gentoo latest pointer is not a clear-signed message")
+    try:
+        body_start = lines.index("") + 1
+        body_end = lines.index("-----BEGIN PGP SIGNATURE-----", body_start)
+    except ValueError:
+        fail("Gentoo latest pointer has invalid clear-sign framing")
+    lines = lines[body_start:body_end]
+    entries = [line.split() for line in lines if line and not line.startswith("#")]
+    if len(entries) != 1 or len(entries[0]) != 2:
+        fail("Gentoo latest pointer must contain exactly one filename and size")
+    filename, raw_size = entries[0]
+    if not FILENAME.fullmatch(filename):
+        fail("Gentoo latest pointer contains an invalid OpenRC Stage 3 path")
+    if not raw_size.isascii() or not raw_size.isdecimal():
+        fail("Gentoo latest pointer contains an invalid Stage 3 size")
+    size = int(raw_size)
+    if not 1 <= size <= MAX_STAGE3:
+        fail("Gentoo Stage 3 size is outside the permitted limit")
+    return filename, size
+
+
+def _download(url: str, destination: pathlib.Path, limit: int, *, opener=urllib.request.urlopen) -> int:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname != "distfiles.gentoo.org" or parsed.username or parsed.password or parsed.port:
+        fail("Gentoo artifact URL is outside the trusted HTTPS host")
+    total = 0
+    try:
+        with opener(url, timeout=HTTP_TIMEOUT) as response, destination.open("xb") as out:
+            if getattr(response, "status", 200) != 200:
+                fail("Gentoo artifact download returned a non-200 response")
+            length = response.headers.get("Content-Length") if getattr(response, "headers", None) else None
+            if length and (not length.isdecimal() or int(length) > limit):
+                fail("Gentoo artifact Content-Length is invalid or too large")
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    fail("Gentoo artifact exceeds its permitted size")
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        if length and total != int(length):
+            fail("Gentoo artifact download was truncated")
+    except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
+        destination.unlink(missing_ok=True)
+        fail(f"Gentoo artifact download failed: {exc}")
+    return total
+
+
+@contextlib.contextmanager
+def fetch_current(keyring: pathlib.Path, *, base: str = OFFICIAL_BASE, opener=urllib.request.urlopen):
+    """Yield atomically staged, trusted Stage 3 paths; always remove fetched data."""
+    parsed = urllib.parse.urlsplit(base)
+    if parsed.scheme != "https" or parsed.hostname != "distfiles.gentoo.org" or parsed.username or parsed.password or parsed.port:
+        fail("Stage 3 mirror must be HTTPS on distfiles.gentoo.org")
+    root = base.rstrip("/") + "/"
+    with tempfile.TemporaryDirectory(prefix="midra-stage3-") as temp:
+        directory = pathlib.Path(temp)
+        pointer_part = directory / "latest.txt.part"
+        pointer = directory / "latest.txt"
+        if _download(urllib.parse.urljoin(root, POINTER), pointer_part, MAX_POINTER, opener=opener) == 0:
+            fail("Gentoo latest pointer is empty")
+        pointer_part.replace(pointer)
+        _trusted_gpgv(keyring, pointer)
+        filename, expected_size = parse_pointer(pointer.read_bytes())
+        archive_part = directory / "stage3.tar.xz.part"
+        signature_part = directory / "stage3.tar.xz.asc.part"
+        archive = directory / "stage3.tar.xz"
+        signature = directory / "stage3.tar.xz.asc"
+        _download(urllib.parse.urljoin(root, filename), archive_part, expected_size, opener=opener)
+        _download(urllib.parse.urljoin(root, filename + ".asc"), signature_part, MAX_SIGNATURE, opener=opener)
+        if archive_part.stat().st_size != expected_size:
+            fail("Gentoo Stage 3 archive size does not match the signed latest pointer")
+        archive_part.replace(archive)
+        signature_part.replace(signature)
+        verify(archive, signature, keyring)
+        yield archive, signature
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", required=True, type=pathlib.Path, help="locally downloaded Gentoo stage3 tarball")
-    parser.add_argument("--signature", required=True, type=pathlib.Path, help="the matching Gentoo .tar.xz.asc signature")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--archive", type=pathlib.Path, help="locally downloaded Gentoo stage3 tarball")
+    source.add_argument("--fetch-current", action="store_true", help="fetch and verify the current official amd64 OpenRC Stage 3")
+    parser.add_argument("--signature", type=pathlib.Path, help="the matching Gentoo .tar.xz.asc signature (required with --archive)")
     parser.add_argument("--keyring", required=True, type=pathlib.Path, help="locally trusted Gentoo release keyring")
     parser.add_argument("--target", required=True, type=pathlib.Path, help="empty temporary target directory (prototype scope)")
     parser.add_argument("--extract", action="store_true", help="unpack after signature and path-safety checks")
     args = parser.parse_args(argv)
     target = check_target(args.target)
-    archive = args.archive.absolute()
-    signature = args.signature.absolute()
     keyring = args.keyring.absolute()
+    if args.fetch_current:
+        if args.signature:
+            parser.error("--signature is only valid with --archive")
+        with fetch_current(keyring) as (archive, signature):
+            return _finish(archive, signature, keyring, target, args.extract)
+    if not args.signature:
+        parser.error("--signature is required with --archive")
+    return _finish(args.archive.absolute(), args.signature.absolute(), keyring, target, args.extract)
+
+
+def _finish(archive: pathlib.Path, signature: pathlib.Path, keyring: pathlib.Path, target: pathlib.Path, extract: bool) -> int:
     verify(archive, signature, keyring)
     members = safe_archive(archive)
     print(f"Verified Gentoo signature; {members} archive members pass the path/link checks.")
-    if not args.extract:
+    if not extract:
         print(f"Plan only: unpack {archive.name} into empty temporary directory {target}")
         return 0
     tar = shutil.which("tar")

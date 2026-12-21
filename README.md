@@ -43,8 +43,8 @@ operations, and unsupported pacman switches fail closed.
 
 ## Stage 3 prototype
 
-The helper takes paths supplied by the operator. It does not download the
-Stage 3, bootstrap Gentoo's release keys, or trust an arbitrary signing key:
+The helper takes paths supplied by the operator, or can fetch the current
+official OpenRC Stage 3 using an already trusted Gentoo keyring:
 
 ```sh
 bin/midra-stage3 \
@@ -53,6 +53,15 @@ bin/midra-stage3 \
   --keyring /path/to/trusted-gentoo-release-keys.gpg \
   --target /tmp/midra-stage3-root
 ```
+
+For the network path, use `--fetch-current --keyring ... --target ...` in
+place of `--archive` and `--signature`. The clear-signed Gentoo latest pointer
+is verified first with that keyring, then the named archive and `.asc` are
+downloaded from HTTPS `distfiles.gentoo.org`; the archive signature is checked
+with the same keyring before its contents are inspected. Downloads have strict
+size, host, filename, and timeout limits and are removed after the command.
+No keys are downloaded or added to trust. The trusted keyring must be prepared
+out of band through Gentoo's documented trust procedure.
 
 The command verifies and prints a plan. Add --extract only for an empty
 temporary target. Do not point this prototype at a disk or installed system.
