@@ -2,9 +2,9 @@
 
 # Midra
 
-Midra es un Sun planificado de SunshineOS basado en Gentoo. Portage sigue siendo el gestor
+Midra es un Sun beta de SunshineOS basado en Gentoo. Portage sigue siendo el gestor
 de paquetes; midra-pacman es un pequeño front end de compatibilidad para los comandos
-habituales de pacman. La entrada de la Starmap todavía no es un Sun instalable.
+habituales de pacman. La entrada de la Starmap se puede elegir (beta, solo en línea); un sistema instalado arranca hasta el inicio de sesión de Plasma en QEMU, y la ruta del instalador (Calamares, GRUB) aún se está verificando.
 
 Este repositorio contiene un prototipo temprano y aislado:
 
